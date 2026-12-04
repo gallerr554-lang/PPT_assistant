@@ -1,0 +1,90 @@
+// Browser-independent regression checks of the existing page functions.
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm');
+const elements=new Map();
+const element=id=>{if(!elements.has(id))elements.set(id,{innerHTML:'',textContent:'',value:'',classList:{add(){},remove(){},contains(){return true;}},addEventListener(){},focus(){}});return elements.get(id);};
+const data={projects:[{id:'p',name:'项目'}],tasks:[],models:[],files:[],settings:{logs:true,rounds:10}};
+const pending=new Map();
+const context=vm.createContext({console, setTimeout:()=>{},clearTimeout(){},FormData:class{},document:{getElementById:element,addEventListener(){}},localStorage:{getItem:()=>null,setItem(){}},fetch:async url=>({ok:true,json:async()=>url==='/api/state'?structuredClone(data):new Promise(resolve=>pending.set(url,resolve))})});
+vm.runInContext(fs.readFileSync('frontend/execution.js','utf8'),context);
+vm.runInContext(fs.readFileSync('frontend/app.js','utf8'),context);
+(async()=>{
+ await new Promise(resolve=>setImmediate(resolve));
+ vm.runInContext(`state.files=[{id:'a',project:'p',task:'t',name:'旧版.pptx',type:'PPT',version:1,size:'10 KB',source:'generated'},{id:'b',project:'p',task:'t',name:'新版.pptx',type:'PPT',version:2,size:'11 KB',source:'generated'}];`,context);
+ const first=vm.runInContext("openPreview('a')",context);
+ const second=vm.runInContext("openPreview('b')",context);
+ await new Promise(resolve=>setImmediate(resolve));
+ pending.get('/api/projects/p/files/b/preview')({slides:[{title:'真实新版',body:'新版内容',blocks:[{text:'新版内容'}]}]});
+ await second;
+ assert(element('drawer').innerHTML.includes('真实新版'));
+ // Simulate SSE replacing all file metadata while an earlier preview is in flight.
+ vm.runInContext('state.files=state.files.map(f=>({...f}));',context);
+ pending.get('/api/projects/p/files/a/preview')({slides:[{title:'真实旧版',body:'旧版内容'}]});
+ await first;
+ assert(element('drawer').innerHTML.includes('真实新版'));
+ assert(!element('drawer').innerHTML.includes('真实旧版'));
+ vm.runInContext("previewId='a';renderDrawer();",context);
+ assert(element('drawer').innerHTML.includes('真实旧版'));
+ vm.runInContext(`current='t';state.tasks=[{id:'t',active_round:2,status:'completed',messages:[{role:'user',text:'生成',round:1},{role:'agent',text:'完成',round:1},{role:'user',text:'修改',round:2}],events:[{id:'s1',kind:'status',round:1,text:'正在理解任务并执行'},{id:'a',kind:'tool',call_id:'1',round:1,text:'生成 PPT'},{id:'b',kind:'artifact',call_id:'1',round:1,file:'a',text:'文件检查通过'},{id:'s2',kind:'status',round:2,text:'正在理解任务并执行'},{id:'c',kind:'tool',call_id:'2',round:2,text:'修改 PPT'},{id:'d',kind:'artifact',call_id:'2',round:2,file:'b',text:'文件检查通过'}]}];state.settings.logs=false;renderMessages();`,context);
+ const html=element('messages').innerHTML;
+ assert.equal((html.match(/class="step done"/g)||[]).length,2);
+ assert(!html.includes('正在理解任务并执行'));
+ assert(!html.includes('第 1 轮')&&!html.includes('第 2 轮'));
+ assert.equal((html.match(/class="execution-status"/g)||[]).length,2);
+ assert(html.includes('历史版本（1）'));
+ assert.equal((html.match(/artifact latest/g)||[]).length,1);
+ assert(html.includes('最新成果'));
+ // The actual component must render semantic vertical list markup, not a hidden table.
+ vm.runInContext(`state.settings.logs=true;renderMessages();`,context);
+ const timelineHtml=element('messages').innerHTML;
+ assert(timelineHtml.includes('<ol class="execution-timeline"'));
+ assert(timelineHtml.includes('<li class="timeline-event'));
+ assert(!/<(?:table|thead|tbody|tr|td|th)\b/i.test(timelineHtml));
+ assert(!timelineHtml.includes('trace-identifiers'));
+ assert(!timelineHtml.includes('执行组'));
+ assert(!timelineHtml.includes('模型调用'));
+ assert(!/<details class="execution-details" open/.test(timelineHtml));
+ const styles=fs.readFileSync('frontend/index.html','utf8');
+ assert(!styles.includes('trace-table'));
+ assert(!styles.includes('trace-identifiers'));
+ assert(styles.includes('max-height:260px;overflow:auto'));
+ // Exercise PDF selection using test-only transport blobs, not a simulated production renderer.
+ const previousFetch=context.fetch;
+ context.URL={createObjectURL:blob=>'blob:'+blob.key};
+ context.fetch=async url=>String(url).endsWith('/render.pdf')?{ok:true,blob:async()=>({type:'application/pdf',key:url})}:previousFetch(url);
+ for(const id of ['a','b']){
+   const job=vm.runInContext(`openPreview('${id}')`,context);
+   await new Promise(resolve=>setImmediate(resolve));
+   pending.get(`/api/projects/p/files/${id}/preview`)({slides:[{title:'内容'+id,body:'真实正文'+id}],render_url:`/api/projects/p/files/${id}/render.pdf`});
+   await job;
+   assert(element('drawer').innerHTML.includes('<iframe'));
+   assert(element('drawer').innerHTML.includes(`/files/${id}/render.pdf`));
+ }
+ vm.runInContext(`state.files.push({id:'c',project:'p',type:'PPT'},{id:'d',project:'p',type:'PPT'});attached=['a','b','c'];toggleAttach('d');`,context);
+ assert.equal(vm.runInContext('attached.length',context),3);
+ // Live status must repaint even while the optional artifact list fetch is pending.
+ context.EventSource=class {constructor(){this.closed=false;}close(){this.closed=true;}};
+ let releaseFiles;
+ context.fetch=async url=>url==='/api/state'?{ok:true,json:()=>new Promise(resolve=>{releaseFiles=resolve;})}:previousFetch(url);
+ vm.runInContext(`state.tasks=[{id:'t',project:'p',active_round:3,execution_id:'execution-3',event_seq:20,status:'running',messages:[{role:'user',round:3,text:'新任务'}],events:[],activity:{phase:'model',text:'模型处理中',since:100}}];runs.t=true;watch('t');`,context);
+ const es=vm.runInContext('streams.t',context);
+ const push=(seq,kind,phase,extra={})=>es.onmessage({data:JSON.stringify({task_id:'t',event:{id:'live-'+seq,seq,kind,round:3,execution_id:'execution-3',time:100,label:'读取参考 PPT：参考A.pptx',call_id:'call-A',tool:'inspect_ppt',resource_id:'A',activity:{phase,text:phase==='tool'?'读取参考 PPT：参考A.pptx':'模型处理中',since:100},...extra}})});
+ push(21,'tool','tool');
+ assert(element('messages').innerHTML.includes('参考A.pptx'));
+ push(22,'artifact','processing',{file:'new-artifact',state:'completed'});
+ push(23,'model_start','model',{call_id:undefined,tool:undefined});
+ assert(element('messages').innerHTML.includes('模型处理中'));
+ assert.equal(vm.runInContext('task().activity.phase',context),'model');
+ await new Promise(resolve=>setImmediate(resolve));
+ assert(releaseFiles,'artifact metadata request should be pending');
+ es.onerror();assert.equal(vm.runInContext('runs.t',context),true);
+ assert(element('messages').innerHTML.includes('正在重连'));
+ es.onmessage({data:JSON.stringify({id:'t',project:'p',active_round:3,event_seq:19,status:'running',messages:[],events:[],activity:{phase:'tool',text:'过期操作'}})});
+ assert.equal(vm.runInContext('task().activity.phase',context),'model');
+ releaseFiles({...data,files:vm.runInContext('state.files',context)});
+ await new Promise(resolve=>setImmediate(resolve));
+ push(24,'done','completed',{state:'completed'});
+ assert.equal(vm.runInContext('task().status',context),'completed');
+ assert(es.closed);
+ assert(!element('messages').innerHTML.includes('第 3 轮'));
+ console.log('UI regressions passed: version cards, round separation and out-of-order preview responses during refresh');
+})().catch(e=>{console.error(e);process.exitCode=1;});

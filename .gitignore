@@ -1,0 +1,35 @@
+# Local environments and dependencies
+.venv/
+venv/
+node_modules/
+
+# Project data: credentials, conversations, uploads and generated files
+/data/
+.secret
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite3-*
+.env
+.env.*
+!.env.example
+
+# Python/test/build output
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+*.egg-info/
+*.log
+
+# Local editor and OS state
+.DS_Store
+.idea/
+.vscode/
+.codex/
